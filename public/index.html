@@ -65,7 +65,6 @@
     padding: 12px; font-size: 0.95rem; font-family: inherit;
   }
   textarea:focus { outline: 1px solid var(--accent); }
-  .interim { color: var(--muted); font-style: italic; font-size: 0.9rem; min-height: 1.3em; margin-top: 6px; }
   audio { width: 100%; margin-top: 12px; display: none; }
   label { color: var(--muted); font-size: 0.9rem; }
   h2 { font-size: 1.05rem; margin: 0 0 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
@@ -109,7 +108,7 @@
 <body>
 <div class="wrap">
   <h1>Sandler Sales Coach</h1>
-  <p class="subtitle">Record a sales conversation, get AI feedback based on the Sandler selling methodology.</p>
+  <p class="subtitle">Record a sales conversation — it's transcribed with Google Cloud Speech-to-Text and analyzed against the Sandler selling methodology.</p>
 
   <div class="panel">
     <div class="controls">
@@ -127,8 +126,7 @@
 
   <div class="panel">
     <h2>Transcript</h2>
-    <textarea id="transcript" dir="auto" placeholder="The live transcript appears here while you record. You can also paste or edit a transcript manually."></textarea>
-    <div class="interim" id="interim"></div>
+    <textarea id="transcript" dir="auto" placeholder="The transcript appears here after you stop recording (Google Cloud Speech-to-Text). You can also paste or edit a transcript manually."></textarea>
     <div class="controls" style="margin-top:12px">
       <button id="analyzeBtn">Get Sandler feedback</button>
       <button id="clearBtn">Clear</button>
@@ -148,26 +146,22 @@
   const playback = document.getElementById("playback");
   const langSel = document.getElementById("lang");
   const transcriptEl = document.getElementById("transcript");
-  const interimEl = document.getElementById("interim");
   const analyzeBtn = document.getElementById("analyzeBtn");
   const clearBtn = document.getElementById("clearBtn");
   const analyzeStatus = document.getElementById("analyzeStatus");
   const feedbackEl = document.getElementById("feedback");
 
   let recording = false;
+  let transcribing = false;
   let mediaRecorder = null;
   let mediaStream = null;
   let audioChunks = [];
-  let recognition = null;
   let timerInterval = null;
   let startTime = 0;
 
-  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if (!SpeechRecognition) {
-    recStatus.textContent =
-      "Live transcription is not supported in this browser — use Chrome. You can still paste a transcript below.";
-    recStatus.classList.add("error");
-  }
+  // ~32 kbps opus keeps a 35-40 minute call under Google's 10 MB inline limit
+  const AUDIO_BITS_PER_SECOND = 32000;
+  const MAX_UPLOAD_BYTES = 9.5 * 1024 * 1024;
 
   function setStatus(el, msg, isError = false) {
     el.textContent = msg;
@@ -180,6 +174,7 @@
   }
 
   async function startRecording() {
+    if (transcribing) return;
     feedbackEl.style.display = "none";
     try {
       mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -189,45 +184,19 @@
     }
 
     audioChunks = [];
-    mediaRecorder = new MediaRecorder(mediaStream);
+    const options = { audioBitsPerSecond: AUDIO_BITS_PER_SECOND };
+    if (MediaRecorder.isTypeSupported("audio/webm;codecs=opus")) {
+      options.mimeType = "audio/webm;codecs=opus";
+    }
+    mediaRecorder = new MediaRecorder(mediaStream, options);
     mediaRecorder.ondataavailable = (e) => { if (e.data.size) audioChunks.push(e.data); };
-    mediaRecorder.onstop = () => {
+    mediaRecorder.onstop = async () => {
       const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || "audio/webm" });
       playback.src = URL.createObjectURL(blob);
       playback.style.display = "block";
+      await transcribe(blob);
     };
     mediaRecorder.start();
-
-    if (SpeechRecognition) {
-      recognition = new SpeechRecognition();
-      recognition.lang = langSel.value;
-      recognition.continuous = true;
-      recognition.interimResults = true;
-
-      recognition.onresult = (event) => {
-        let interim = "";
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          const r = event.results[i];
-          if (r.isFinal) {
-            const text = r[0].transcript.trim();
-            if (text) transcriptEl.value = (transcriptEl.value ? transcriptEl.value + "\n" : "") + text;
-            transcriptEl.scrollTop = transcriptEl.scrollHeight;
-          } else {
-            interim += r[0].transcript;
-          }
-        }
-        interimEl.textContent = interim;
-      };
-      recognition.onerror = (e) => {
-        if (e.error === "not-allowed" || e.error === "service-not-allowed") {
-          setStatus(recStatus, "Speech recognition was blocked (" + e.error + "). Audio is still being recorded.", true);
-        }
-        // "no-speech" and "aborted" are routine; onend handles restart
-      };
-      // Chrome stops recognition after silence — restart while still recording
-      recognition.onend = () => { if (recording) { try { recognition.start(); } catch {} } };
-      recognition.start();
-    }
 
     recording = true;
     recordBtn.classList.add("recording");
@@ -235,27 +204,63 @@
     langSel.disabled = true;
     startTime = Date.now();
     timerInterval = setInterval(() => { timerEl.textContent = fmtTime(Date.now() - startTime); }, 500);
-    setStatus(recStatus, SpeechRecognition ? "Recording and transcribing… speak normally." : "Recording audio (no live transcription in this browser).");
+    setStatus(recStatus, "Recording… the transcript will be generated when you stop.");
   }
 
   function stopRecording() {
     recording = false;
-    if (recognition) { recognition.onend = null; try { recognition.stop(); } catch {} recognition = null; }
     if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
     if (mediaStream) { mediaStream.getTracks().forEach((t) => t.stop()); mediaStream = null; }
     clearInterval(timerInterval);
-    interimEl.textContent = "";
     recordBtn.classList.remove("recording");
     recordLabel.textContent = "Start recording";
     langSel.disabled = false;
-    setStatus(recStatus, "Recording stopped. Review the transcript, then click “Get Sandler feedback”.");
+  }
+
+  async function transcribe(blob) {
+    if (blob.size < 2000) {
+      setStatus(recStatus, "Recording was too short — nothing to transcribe.", true);
+      return;
+    }
+    if (blob.size > MAX_UPLOAD_BYTES) {
+      setStatus(recStatus, "Recording is too large to transcribe (limit ~10 MB, roughly 35-40 minutes).", true);
+      return;
+    }
+
+    transcribing = true;
+    recordBtn.disabled = true;
+    recStatus.innerHTML = '<span class="spinner"></span>Transcribing with Google Cloud Speech-to-Text… this takes roughly half the length of the recording.';
+    recStatus.classList.remove("error");
+
+    try {
+      const res = await fetch("/api/transcribe?language=" + encodeURIComponent(langSel.value), {
+        method: "POST",
+        headers: { "Content-Type": blob.type || "audio/webm" },
+        body: blob,
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Transcription failed (" + res.status + ")");
+
+      transcriptEl.value = (transcriptEl.value ? transcriptEl.value + "\n\n" : "") + data.transcript;
+      transcriptEl.scrollTop = transcriptEl.scrollHeight;
+      setStatus(
+        recStatus,
+        data.diarized
+          ? "Transcription done (speakers labeled). Review the transcript, then click “Get Sandler feedback”."
+          : "Transcription done (speaker labels not available for this language). Review the transcript, then click “Get Sandler feedback”."
+      );
+    } catch (err) {
+      setStatus(recStatus, err.message, true);
+    } finally {
+      transcribing = false;
+      recordBtn.disabled = false;
+    }
   }
 
   recordBtn.addEventListener("click", () => (recording ? stopRecording() : startRecording()));
 
   clearBtn.addEventListener("click", () => {
     transcriptEl.value = "";
-    interimEl.textContent = "";
     feedbackEl.style.display = "none";
     setStatus(analyzeStatus, "");
   });

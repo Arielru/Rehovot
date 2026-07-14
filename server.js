@@ -7,12 +7,192 @@ const Anthropic = require("@anthropic-ai/sdk");
 const app = express();
 const PORT = process.env.PORT || 3000;
 
-app.use(express.json({ limit: "2mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
 const client = new Anthropic();
 
+/* ------------------------------------------------------------------ */
+/* Google Cloud Speech-to-Text                                         */
+/* ------------------------------------------------------------------ */
+
+const GOOGLE_STT_BASE = "https://speech.googleapis.com/v1";
+
+// Inline audio for longrunningrecognize is capped at 10 MB by Google.
+const MAX_AUDIO_BYTES = 9.5 * 1024 * 1024;
+
+async function googleRecognize({ audioBase64, languageCode, diarize, apiKey }) {
+  const config = {
+    encoding: "WEBM_OPUS",
+    sampleRateHertz: 48000,
+    audioChannelCount: 1,
+    languageCode,
+    enableAutomaticPunctuation: true,
+  };
+  if (diarize) {
+    config.diarizationConfig = {
+      enableSpeakerDiarization: true,
+      minSpeakerCount: 2,
+      maxSpeakerCount: 2,
+    };
+  }
+
+  const startRes = await fetch(
+    `${GOOGLE_STT_BASE}/speech:longrunningrecognize?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ config, audio: { content: audioBase64 } }),
+    }
+  );
+  const startData = await startRes.json().catch(() => ({}));
+  if (!startRes.ok) {
+    const err = new Error(startData?.error?.message || `Google Speech-to-Text error (HTTP ${startRes.status})`);
+    err.googleStatus = startRes.status;
+    throw err;
+  }
+
+  // Poll the long-running operation until it finishes (typically well under
+  // real-time; we allow up to 5 minutes).
+  const opName = startData.name;
+  const deadline = Date.now() + 5 * 60 * 1000;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const pollRes = await fetch(
+      `${GOOGLE_STT_BASE}/operations/${opName}?key=${encodeURIComponent(apiKey)}`
+    );
+    const pollData = await pollRes.json().catch(() => ({}));
+    if (!pollRes.ok) {
+      throw new Error(pollData?.error?.message || `Google Speech-to-Text poll error (HTTP ${pollRes.status})`);
+    }
+    if (pollData.done) {
+      if (pollData.error) {
+        throw new Error(pollData.error.message || "Google Speech-to-Text failed.");
+      }
+      return pollData.response?.results || [];
+    }
+  }
+  throw new Error("Transcription timed out after 5 minutes. Try a shorter recording.");
+}
+
+// With diarization, Google appends a final result whose words[] carry
+// speakerTag for the whole audio. Group consecutive words by speaker.
+function buildDiarizedTranscript(results) {
+  let words = null;
+  for (let i = results.length - 1; i >= 0; i--) {
+    const alt = results[i]?.alternatives?.[0];
+    if (alt?.words?.length && alt.words[0].speakerTag !== undefined) {
+      words = alt.words;
+      break;
+    }
+  }
+  if (!words) return null;
+
+  const lines = [];
+  let tag = null;
+  let current = [];
+  for (const w of words) {
+    if (w.speakerTag !== tag) {
+      if (current.length) lines.push(`Speaker ${tag}: ${current.join(" ")}`);
+      tag = w.speakerTag;
+      current = [];
+    }
+    current.push(w.word);
+  }
+  if (current.length) lines.push(`Speaker ${tag}: ${current.join(" ")}`);
+  return lines.join("\n");
+}
+
+function buildPlainTranscript(results) {
+  return results
+    .map((r) => r.alternatives?.[0]?.transcript?.trim() || "")
+    .filter(Boolean)
+    .join("\n");
+}
+
+app.post(
+  "/api/transcribe",
+  express.raw({ type: () => true, limit: "25mb" }),
+  async (req, res) => {
+    const apiKey = process.env.GOOGLE_SPEECH_API_KEY;
+    if (!apiKey) {
+      return res.status(500).json({
+        error:
+          "Google Speech-to-Text API key is missing. Set GOOGLE_SPEECH_API_KEY in .env and restart the server.",
+      });
+    }
+
+    const audio = req.body;
+    if (!audio || !audio.length) {
+      return res.status(400).json({ error: "No audio received." });
+    }
+    if (audio.length > MAX_AUDIO_BYTES) {
+      return res.status(413).json({
+        error:
+          "Recording is too large for inline transcription (limit ~10 MB, roughly 35-40 minutes). Record a shorter call.",
+      });
+    }
+
+    const languageCode = /^[a-z]{2,3}(-[A-Za-z0-9]{2,8})?$/.test(req.query.language || "")
+      ? req.query.language
+      : "en-US";
+
+    const audioBase64 = audio.toString("base64");
+
+    try {
+      let diarized = true;
+      let results;
+      try {
+        results = await googleRecognize({ audioBase64, languageCode, diarize: true, apiKey });
+      } catch (err) {
+        // Speaker diarization is not supported for every language (e.g. Hebrew).
+        // Retry once without it instead of failing the whole request.
+        if (/diariz|speaker/i.test(err.message || "")) {
+          diarized = false;
+          results = await googleRecognize({ audioBase64, languageCode, diarize: false, apiKey });
+        } else {
+          throw err;
+        }
+      }
+
+      let transcript = diarized ? buildDiarizedTranscript(results) : null;
+      if (!transcript) {
+        diarized = false;
+        transcript = buildPlainTranscript(results);
+      }
+
+      if (!transcript.trim()) {
+        return res.status(422).json({
+          error: "No speech was detected in the recording. Check your microphone and try again.",
+        });
+      }
+
+      return res.json({ transcript, diarized });
+    } catch (err) {
+      console.error("Transcription error:", err.message);
+      if (err.googleStatus === 400 && /API key/i.test(err.message)) {
+        return res.status(500).json({
+          error: "Google rejected the API key: " + err.message,
+        });
+      }
+      if (err.googleStatus === 403) {
+        return res.status(500).json({
+          error:
+            "Google Speech-to-Text refused the request (403). Check that the Speech-to-Text API is enabled in your Google Cloud project, billing is active, and the API key has no blocking restrictions. Details: " +
+            err.message,
+        });
+      }
+      return res.status(502).json({ error: "Transcription failed: " + err.message });
+    }
+  }
+);
+
+/* ------------------------------------------------------------------ */
+/* Claude — Sandler feedback                                           */
+/* ------------------------------------------------------------------ */
+
 const SANDLER_SYSTEM_PROMPT = `You are an expert sales coach certified in the Sandler Selling System. You analyze transcripts of sales conversations and give the SALESPERSON concrete, actionable feedback grounded strictly in Sandler methodology.
+
+The transcript may contain generic speaker labels (e.g. "Speaker 1", "Speaker 2"). Infer from context which speaker is the salesperson and which is the prospect, and say which is which in your summary.
 
 Evaluate the call against the seven Sandler compartments:
 1. Bonding & Rapport — Did the salesperson build genuine trust and match the prospect's communication style (DISC awareness), without being sycophantic?
@@ -50,7 +230,7 @@ const FEEDBACK_SCHEMA = {
     summary: {
       type: "string",
       description:
-        "3-5 sentence executive summary of how the salesperson performed on this call from a Sandler perspective",
+        "3-5 sentence executive summary of how the salesperson performed on this call from a Sandler perspective, including which speaker was identified as the salesperson if speaker labels were present",
     },
     talk_listen_estimate: {
       type: "string",
@@ -150,7 +330,7 @@ const FEEDBACK_SCHEMA = {
   additionalProperties: false,
 };
 
-app.post("/api/feedback", async (req, res) => {
+app.post("/api/feedback", express.json({ limit: "2mb" }), async (req, res) => {
   const transcript = (req.body?.transcript || "").trim();
 
   if (!transcript) {
@@ -163,7 +343,7 @@ app.post("/api/feedback", async (req, res) => {
   }
   if (!process.env.ANTHROPIC_API_KEY && !process.env.ANTHROPIC_AUTH_TOKEN) {
     return res.status(500).json({
-      error: "Server is missing an Anthropic API key. Set ANTHROPIC_API_KEY in .env and restart the server.",
+      error: "Anthropic API key is missing. Set ANTHROPIC_API_KEY in .env and restart the server.",
     });
   }
 
@@ -205,7 +385,7 @@ app.post("/api/feedback", async (req, res) => {
   } catch (err) {
     if (err instanceof Anthropic.AuthenticationError) {
       return res.status(500).json({
-        error: "Anthropic API key is missing or invalid. Set ANTHROPIC_API_KEY in .env and restart the server.",
+        error: "Anthropic API key is invalid. Check ANTHROPIC_API_KEY in .env and restart the server.",
       });
     }
     if (err instanceof Anthropic.RateLimitError) {
@@ -223,11 +403,14 @@ app.post("/api/feedback", async (req, res) => {
   }
 });
 
+/* ------------------------------------------------------------------ */
+
 app.listen(PORT, () => {
   console.log(`Sandler Sales Coach running at http://localhost:${PORT}`);
+  if (!process.env.GOOGLE_SPEECH_API_KEY) {
+    console.warn("WARNING: GOOGLE_SPEECH_API_KEY is not set — transcription will fail. See .env.example.");
+  }
   if (!process.env.ANTHROPIC_API_KEY) {
-    console.warn(
-      "WARNING: ANTHROPIC_API_KEY is not set. The UI will load, but feedback requests will fail until you set it (see .env.example)."
-    );
+    console.warn("WARNING: ANTHROPIC_API_KEY is not set — feedback will fail. See .env.example.");
   }
 });
