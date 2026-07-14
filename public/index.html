@@ -1,0 +1,389 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Sandler Sales Coach</title>
+<style>
+  :root {
+    --bg: #0f1218;
+    --panel: #181d26;
+    --panel-2: #1f2632;
+    --text: #e8ebf0;
+    --muted: #9aa4b2;
+    --accent: #4f8cff;
+    --green: #3ecf8e;
+    --yellow: #f5b83d;
+    --red: #f0616d;
+    --border: #2a3342;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  .wrap { max-width: 860px; margin: 0 auto; padding: 24px 16px 80px; }
+  h1 { font-size: 1.5rem; margin: 0 0 4px; }
+  .subtitle { color: var(--muted); margin: 0 0 24px; font-size: 0.95rem; }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 18px;
+    margin-bottom: 18px;
+  }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  select, button {
+    font-size: 1rem;
+    border-radius: 8px;
+    border: 1px solid var(--border);
+    padding: 10px 16px;
+    background: var(--panel-2);
+    color: var(--text);
+    cursor: pointer;
+  }
+  select { cursor: auto; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  #recordBtn.recording { background: var(--red); border-color: var(--red); color: #fff; }
+  #recordBtn .dot {
+    display: inline-block; width: 10px; height: 10px; border-radius: 50%;
+    background: var(--red); margin-right: 8px; vertical-align: baseline;
+  }
+  #recordBtn.recording .dot { background: #fff; animation: pulse 1.2s infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
+  #analyzeBtn { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .timer { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .status { color: var(--muted); font-size: 0.9rem; min-height: 1.2em; margin-top: 10px; }
+  .status.error { color: var(--red); }
+  textarea {
+    width: 100%; min-height: 160px; resize: vertical;
+    background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; font-size: 0.95rem; font-family: inherit;
+  }
+  textarea:focus { outline: 1px solid var(--accent); }
+  .interim { color: var(--muted); font-style: italic; font-size: 0.9rem; min-height: 1.3em; margin-top: 6px; }
+  audio { width: 100%; margin-top: 12px; display: none; }
+  label { color: var(--muted); font-size: 0.9rem; }
+  h2 { font-size: 1.05rem; margin: 0 0 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+
+  /* Feedback */
+  #feedback { display: none; }
+  .score-hero { display: flex; align-items: center; gap: 18px; margin-bottom: 14px; }
+  .score-circle {
+    width: 74px; height: 74px; border-radius: 50%; flex-shrink: 0;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 1.7rem; font-weight: 700; border: 4px solid var(--accent);
+  }
+  .stage { margin-bottom: 14px; }
+  .stage-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }
+  .stage-name { font-weight: 600; }
+  .stage-score { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .bar { height: 8px; background: var(--panel-2); border-radius: 4px; overflow: hidden; }
+  .bar > div { height: 100%; border-radius: 4px; transition: width 0.4s ease; }
+  .stage-text { font-size: 0.92rem; color: var(--muted); margin-top: 6px; }
+  .evidence { font-size: 0.88rem; color: var(--muted); margin: 4px 0 0 14px; padding: 0; }
+  .evidence li { margin-bottom: 2px; }
+  ul.plain { padding-left: 20px; margin: 0; }
+  ul.plain li { margin-bottom: 8px; }
+  .improvement { border-left: 3px solid var(--yellow); padding-left: 12px; margin-bottom: 14px; }
+  .improvement .try { color: var(--green); font-size: 0.92rem; margin-top: 4px; }
+  .moment { border-left: 3px solid var(--border); padding-left: 12px; margin-bottom: 12px; }
+  .moment.positive { border-color: var(--green); }
+  .moment.missed_opportunity { border-color: var(--yellow); }
+  .moment.mistake { border-color: var(--red); }
+  .moment .quote { font-style: italic; }
+  .moment .comment { font-size: 0.92rem; color: var(--muted); margin-top: 2px; }
+  .tag { font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+  .spinner {
+    display: inline-block; width: 16px; height: 16px; vertical-align: -3px; margin-right: 8px;
+    border: 2px solid var(--muted); border-top-color: transparent; border-radius: 50%;
+    animation: spin 0.8s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Sandler Sales Coach</h1>
+  <p class="subtitle">Record a sales conversation, get AI feedback based on the Sandler selling methodology.</p>
+
+  <div class="panel">
+    <div class="controls">
+      <label for="lang">Language</label>
+      <select id="lang">
+        <option value="en-US" selected>English (US)</option>
+        <option value="he-IL">עברית (Hebrew)</option>
+      </select>
+      <button id="recordBtn"><span class="dot"></span><span id="recordLabel">Start recording</span></button>
+      <span class="timer" id="timer">00:00</span>
+    </div>
+    <div class="status" id="recStatus"></div>
+    <audio id="playback" controls></audio>
+  </div>
+
+  <div class="panel">
+    <h2>Transcript</h2>
+    <textarea id="transcript" dir="auto" placeholder="The live transcript appears here while you record. You can also paste or edit a transcript manually."></textarea>
+    <div class="interim" id="interim"></div>
+    <div class="controls" style="margin-top:12px">
+      <button id="analyzeBtn">Get Sandler feedback</button>
+      <button id="clearBtn">Clear</button>
+    </div>
+    <div class="status" id="analyzeStatus"></div>
+  </div>
+
+  <div class="panel" id="feedback"></div>
+</div>
+
+<script>
+(() => {
+  const recordBtn = document.getElementById("recordBtn");
+  const recordLabel = document.getElementById("recordLabel");
+  const timerEl = document.getElementById("timer");
+  const recStatus = document.getElementById("recStatus");
+  const playback = document.getElementById("playback");
+  const langSel = document.getElementById("lang");
+  const transcriptEl = document.getElementById("transcript");
+  const interimEl = document.getElementById("interim");
+  const analyzeBtn = document.getElementById("analyzeBtn");
+  const clearBtn = document.getElementById("clearBtn");
+  const analyzeStatus = document.getElementById("analyzeStatus");
+  const feedbackEl = document.getElementById("feedback");
+
+  let recording = false;
+  let mediaRecorder = null;
+  let mediaStream = null;
+  let audioChunks = [];
+  let recognition = null;
+  let timerInterval = null;
+  let startTime = 0;
+
+  const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SpeechRecognition) {
+    recStatus.textContent =
+      "Live transcription is not supported in this browser — use Chrome. You can still paste a transcript below.";
+    recStatus.classList.add("error");
+  }
+
+  function setStatus(el, msg, isError = false) {
+    el.textContent = msg;
+    el.classList.toggle("error", isError);
+  }
+
+  function fmtTime(ms) {
+    const s = Math.floor(ms / 1000);
+    return String(Math.floor(s / 60)).padStart(2, "0") + ":" + String(s % 60).padStart(2, "0");
+  }
+
+  async function startRecording() {
+    feedbackEl.style.display = "none";
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      setStatus(recStatus, "Microphone access denied. Allow microphone permission and try again.", true);
+      return;
+    }
+
+    audioChunks = [];
+    mediaRecorder = new MediaRecorder(mediaStream);
+    mediaRecorder.ondataavailable = (e) => { if (e.data.size) audioChunks.push(e.data); };
+    mediaRecorder.onstop = () => {
+      const blob = new Blob(audioChunks, { type: mediaRecorder.mimeType || "audio/webm" });
+      playback.src = URL.createObjectURL(blob);
+      playback.style.display = "block";
+    };
+    mediaRecorder.start();
+
+    if (SpeechRecognition) {
+      recognition = new SpeechRecognition();
+      recognition.lang = langSel.value;
+      recognition.continuous = true;
+      recognition.interimResults = true;
+
+      recognition.onresult = (event) => {
+        let interim = "";
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          const r = event.results[i];
+          if (r.isFinal) {
+            const text = r[0].transcript.trim();
+            if (text) transcriptEl.value = (transcriptEl.value ? transcriptEl.value + "\n" : "") + text;
+            transcriptEl.scrollTop = transcriptEl.scrollHeight;
+          } else {
+            interim += r[0].transcript;
+          }
+        }
+        interimEl.textContent = interim;
+      };
+      recognition.onerror = (e) => {
+        if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+          setStatus(recStatus, "Speech recognition was blocked (" + e.error + "). Audio is still being recorded.", true);
+        }
+        // "no-speech" and "aborted" are routine; onend handles restart
+      };
+      // Chrome stops recognition after silence — restart while still recording
+      recognition.onend = () => { if (recording) { try { recognition.start(); } catch {} } };
+      recognition.start();
+    }
+
+    recording = true;
+    recordBtn.classList.add("recording");
+    recordLabel.textContent = "Stop recording";
+    langSel.disabled = true;
+    startTime = Date.now();
+    timerInterval = setInterval(() => { timerEl.textContent = fmtTime(Date.now() - startTime); }, 500);
+    setStatus(recStatus, SpeechRecognition ? "Recording and transcribing… speak normally." : "Recording audio (no live transcription in this browser).");
+  }
+
+  function stopRecording() {
+    recording = false;
+    if (recognition) { recognition.onend = null; try { recognition.stop(); } catch {} recognition = null; }
+    if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
+    if (mediaStream) { mediaStream.getTracks().forEach((t) => t.stop()); mediaStream = null; }
+    clearInterval(timerInterval);
+    interimEl.textContent = "";
+    recordBtn.classList.remove("recording");
+    recordLabel.textContent = "Start recording";
+    langSel.disabled = false;
+    setStatus(recStatus, "Recording stopped. Review the transcript, then click “Get Sandler feedback”.");
+  }
+
+  recordBtn.addEventListener("click", () => (recording ? stopRecording() : startRecording()));
+
+  clearBtn.addEventListener("click", () => {
+    transcriptEl.value = "";
+    interimEl.textContent = "";
+    feedbackEl.style.display = "none";
+    setStatus(analyzeStatus, "");
+  });
+
+  analyzeBtn.addEventListener("click", async () => {
+    const transcript = transcriptEl.value.trim();
+    if (!transcript) {
+      setStatus(analyzeStatus, "Transcript is empty — record or paste a conversation first.", true);
+      return;
+    }
+    if (recording) stopRecording();
+
+    analyzeBtn.disabled = true;
+    feedbackEl.style.display = "none";
+    analyzeStatus.innerHTML = '<span class="spinner"></span>Analyzing the call against the Sandler methodology… this can take up to a minute.';
+    analyzeStatus.classList.remove("error");
+
+    try {
+      const res = await fetch("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ transcript }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Request failed (" + res.status + ")");
+      renderFeedback(data.feedback);
+      setStatus(analyzeStatus, "");
+    } catch (err) {
+      setStatus(analyzeStatus, err.message, true);
+    } finally {
+      analyzeBtn.disabled = false;
+    }
+  });
+
+  function scoreColor(score) {
+    if (score >= 7) return "var(--green)";
+    if (score >= 4) return "var(--yellow)";
+    return "var(--red)";
+  }
+
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function renderFeedback(fb) {
+    feedbackEl.innerHTML = "";
+    feedbackEl.dir = "auto";
+
+    // Overall
+    const hero = el("div", "score-hero");
+    const circle = el("div", "score-circle", String(fb.overall_score));
+    circle.style.borderColor = scoreColor(fb.overall_score);
+    hero.appendChild(circle);
+    const heroText = el("div");
+    heroText.appendChild(el("div", "tag", "Overall Sandler score"));
+    heroText.appendChild(el("div", null, fb.summary));
+    hero.appendChild(heroText);
+    feedbackEl.appendChild(hero);
+
+    if (fb.talk_listen_estimate) {
+      const tl = el("div", "stage-text", "🗣 " + fb.talk_listen_estimate);
+      tl.style.marginBottom = "18px";
+      feedbackEl.appendChild(tl);
+    }
+
+    // Stages
+    feedbackEl.appendChild(el("h2", null, "Sandler stages"));
+    for (const stage of fb.stages || []) {
+      const s = el("div", "stage");
+      const head = el("div", "stage-head");
+      head.appendChild(el("span", "stage-name", stage.name));
+      head.appendChild(el("span", "stage-score", stage.score + "/10"));
+      s.appendChild(head);
+      const bar = el("div", "bar");
+      const fill = el("div");
+      fill.style.width = (stage.score * 10) + "%";
+      fill.style.background = scoreColor(stage.score);
+      bar.appendChild(fill);
+      s.appendChild(bar);
+      s.appendChild(el("div", "stage-text", stage.assessment));
+      if (stage.evidence && stage.evidence.length) {
+        const ul = el("ul", "evidence");
+        for (const ev of stage.evidence) ul.appendChild(el("li", null, "“" + ev + "”"));
+        s.appendChild(ul);
+      }
+      feedbackEl.appendChild(s);
+    }
+
+    // Strengths
+    if (fb.strengths && fb.strengths.length) {
+      feedbackEl.appendChild(el("h2", null, "Strengths"));
+      const ul = el("ul", "plain");
+      for (const st of fb.strengths) ul.appendChild(el("li", null, st));
+      feedbackEl.appendChild(ul);
+    }
+
+    // Improvements
+    if (fb.improvements && fb.improvements.length) {
+      feedbackEl.appendChild(el("h2", null, "What to improve"));
+      for (const imp of fb.improvements) {
+        const d = el("div", "improvement");
+        d.appendChild(el("div", null, imp.issue));
+        d.appendChild(el("div", "stage-text", imp.why_it_matters));
+        d.appendChild(el("div", "try", "Try instead: " + imp.try_instead));
+        feedbackEl.appendChild(d);
+      }
+    }
+
+    // Key moments
+    if (fb.key_moments && fb.key_moments.length) {
+      feedbackEl.appendChild(el("h2", null, "Key moments"));
+      const labels = { positive: "Well done", missed_opportunity: "Missed opportunity", mistake: "Mistake" };
+      for (const m of fb.key_moments) {
+        const d = el("div", "moment " + m.type);
+        d.appendChild(el("div", "tag", labels[m.type] || m.type));
+        d.appendChild(el("div", "quote", "“" + m.quote + "”"));
+        d.appendChild(el("div", "comment", m.comment));
+        feedbackEl.appendChild(d);
+      }
+    }
+
+    feedbackEl.style.display = "block";
+    feedbackEl.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
+})();
+</script>
+</body>
+</html>
